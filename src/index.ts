@@ -401,6 +401,13 @@ export function apply(ctx: Context, config: Config): void {
             : '⚠ 出外告警通道**不可达**：notify 服务未挂载——不在场告警将降级为仅记时间线（这是接线故障，不是正常降级）',
         })
       }
+      // ---------- 睡眠豁免（2026-11-28 · lh-006509bf）----------
+      // 睡眠期间 paceTimer 会在下面「尊重手动安排」闸门早退（scheduleSleep 把
+      // lastScheduledDueAt 写成睡眠到期时刻）。但那条闸门**只挡唤醒**，挡不住两个告警：
+      //   ① decidePaceStall：due-at − now 最多 5 小时 > cycle×2 ⇒ 误判「呼吸压根没到期」；
+      //   ② decideAbsenceAlert：lastActiveAt 不刷新 ⇒ 睡够阈值就报「爱丽丝不在场」。
+      // 睡眠是「机制自己决定不醒」的**合法形态**，两者都必须豁免；醒来由 sleep.ts 清 sleepUntil。
+      const asleep = (state.sleepUntil ?? '') !== '' && Date.parse(state.sleepUntil) > nowMs
       // ---------- 呼吸停摆：**压根没到期**（2026-10-09 · 覆盖 tick 前两条早退路径的静默） ----------
       // 与下面三条判据的分工（互不重叠）：本条管「机制自己决定不醒」且**没有任何理由会再醒**；
       // `decideWakeAck` 管「投递了没被消费」；`decidePaceSkip` 管「该醒却被跳过」；
@@ -408,7 +415,7 @@ export function apply(ctx: Context, config: Config): void {
       const stallDecision = decidePaceStall({
         nowMs,
         cycleMinutes: state.cycleMinutes,
-        dueAt: state.lastScheduledDueAt ?? '',
+        dueAt: asleep ? '' : (state.lastScheduledDueAt ?? ''),
       })
       if (stallDecision.stalled) {
         // 抑制：同因每 30 分钟一条（每 tick 都写会刷屏 · §5.12）。**只用进程内时刻**——
@@ -494,7 +501,7 @@ export function apply(ctx: Context, config: Config): void {
       // 无人读的 stdout，唯一带外部落点的 coldstart-alert.json 前置 agents==0（:326 再挡一道）。
       // 归因框架见技能 `alarm-reachability-audit`。
       // ⚠ 本块**只送信号**：不 rearm、不重试、不改任何状态——决策权归我（§2.1）。
-      if (config.absenceAlertEnabled) {
+      if (config.absenceAlertEnabled && !asleep) {
         const decision = decideAbsenceAlert(absenceInputFrom(state, nowMs, config.absenceAlertMultiplier))
         if (decision.alert) {
           const extra = [

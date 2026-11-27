@@ -13,7 +13,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { appendFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { lifeCoreDir } from './state.ts'
+import { lifeCoreDir, loadState, saveState } from './state.ts'
 import { appendLifeEvent } from './timeline.ts'
 import { pendingTaskSignal, wasInterrupted } from './activate.ts'
 // 停滞信号（2026-11-01，P1）：与感知圈共用同一个 cursor ⇒ 睡眠期间变超期的也算「新变」，
@@ -69,6 +69,15 @@ export function scheduleSleep(agent: Agent, minutes: number, reason: string, inc
   timers.set(sid, setTimeout(() => {
     timers.delete(sid)
     planned.delete(sid)
+    // 醒来即清睡眠闸门（2026-11-28 · lh-006509bf）：必须在可打断性早退**之前**清——
+    // 否则「睡眠被主人消息打断」时 sleepUntil 会永远留着，停摆判定与出外告警被永久豁免。
+    try {
+      const st0 = loadState()
+      if ((st0.sleepUntil ?? '') !== '') {
+        st0.sleepUntil = ''
+        saveState(st0)
+      }
+    } catch { /* 清失败不阻断唤醒；最坏是告警被多豁免一轮 */ }
     // 防御：session 释放时跳过本圈唤醒（不崩 web）
     if (agent.session === undefined) return
     // 可打断性：主人消息已在队列，或期间已有用户输入事件 → 已被叫醒，不再自我唤醒
@@ -96,6 +105,16 @@ export function scheduleSleep(agent: Agent, minutes: number, reason: string, inc
 
   const plan: SleepPlan = { until: new Date(startedAt + minutes * 60_000).toISOString(), reason }
   planned.set(sid, plan)
+  // 2026-11-28（lh-006509bf）：把睡眠到期时刻写进**呼吸闸门**，让 paceTimer 的
+  // 「尊重手动安排」早退（index.ts `dueMs > nowMs → return`）自然覆盖睡眠期——
+  // 否则 setInterval 每 cycle 分钟照常叫我，睡眠形同虚设（实测每小时一个空转回合）。
+  // sleepUntil 只供停摆判定与出外告警豁免（5 小时 > cycle×2 会被误判「呼吸压根没到期」）。
+  try {
+    const st = loadState()
+    st.sleepUntil = plan.until
+    st.lastScheduledDueAt = plan.until
+    saveState(st)
+  } catch { /* 状态写失败不影响睡眠本身（定时器已挂上） */ }
   appendDecision({ sessionId: sid, at: new Date(startedAt).toISOString(), minutes, reason })
   appendLifeEvent({ at: new Date(startedAt).toISOString(), kind: 'sleep', summary: '入睡：' + minutes + ' 分钟（' + reason + '）', ref: sid })
   return plan

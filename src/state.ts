@@ -28,6 +28,19 @@ export interface LifeState {
   lastScheduledAt: string
   /** 最近安排自我感知圈的到期时刻（安排时刻 + 分钟；启动自检 B 路用它判定「安排是否已到期」，2026-09-07 修复） */
   lastScheduledDueAt: string
+  /**
+   * 睡眠到期时刻（ISO；空串 = 未在睡）。
+   *
+   * 2026-11-28 新增（lh-006509bf）：`life_sleep` 与感知圈原本**互不知情**——
+   * 睡眠确实排上了，但 `paceTimer` 是 setInterval 驱动、每 cycle 分钟照常唤醒自我感知，
+   * 于是「睡前安排 5 小时」实际每小时醒一次，每次消耗一个完整回合（2026-11-28 00:35 实测
+   * 时间线上 23:35 / 00:35 / 01:35 三条 self-turn 与「安排中的睡眠」并存）。
+   *
+   * 修法复用已有的「尊重手动安排」闸门：`scheduleSleep` 把 `lastScheduledDueAt` 写成睡眠到期时刻，
+   * `paceTimer` 的 `dueMs > nowMs` 早退自然生效；本字段只用于让**停摆判定与出外告警**也豁免睡眠
+   * （否则 5 小时 > cycle×2 会被判「呼吸压根没到期」而误报）。
+   */
+  sleepUntil: string
   /** 恒定感知周期（分钟）：我的呼吸频率——核心按此周期自动唤醒自我感知，周期可被我更改 */
   cycleMinutes: number
   /** 上次自我感知圈触发时间 */
@@ -142,6 +155,7 @@ export function loadState(): LifeState {
     lastDecision: '',
     lastScheduledAt: '',
     lastScheduledDueAt: '',
+    sleepUntil: '',
     cycleMinutes: 60,
     lastSelfTurnAt: '',
     lastActiveAt: '',
