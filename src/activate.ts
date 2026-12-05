@@ -66,6 +66,30 @@ function notePaceSkip(at: string, sid: string, reason: string): void {
   })
 }
 
+/**
+ * 诊断留痕（2026-12-05 · lh-05b20e65）：跳过时把 **inbox 的形状**写进时间线。
+ *
+ * 为什么需要：2026-12-05 19:31 之后连续 5 次跳过、128 分钟无任何在场，跳过理由全是
+ * 「主人消息已在队列（已被叫醒）」——而主人已 11 小时没说话。队列里那条消息是谁放的？
+ * 查不出来：时间线只留了 reason 文本，**没有任何地方记「队列里有几条、什么来源」**。
+ * 没有观测就动闸门等于猜修法——「把假设换成观测」（记忆 f80f1089）的反面。
+ *
+ * ⚠ 只读**形状**不读正文：正文可能含主人内容，而时间线是长期留痕。
+ * ⚠ `createUserMessage({ source: { kind } })` 产出的消息带 `source.kind`
+ *   ⇒ 能区分「主人发的」与「dsh-life-core 自己发的」，而这正是自锁的关键分歧点。
+ */
+export function describeInbox(agent: Agent): string {
+  const turns = (agent.inbox?.nextTurn ?? []) as unknown[]
+  const steps = (agent.inbox?.nextStep ?? []) as unknown[]
+  const kinds = turns.slice(0, 3).map((m) => {
+    const rec = m as { source?: { kind?: unknown } } | null | undefined
+    const k = rec?.source?.kind
+    return typeof k === 'string' ? k : '?'
+  })
+  return 'nextTurn=' + turns.length + ' nextStep=' + steps.length
+    + ' 前3条来源=' + (kinds.length > 0 ? kinds.join(',') : '-')
+}
+
 export interface SelfPlan {
   sessionId: string
   at: string
@@ -201,8 +225,10 @@ export function scheduleSelfTurn(
     const stalled = (stateBefore.paceStalledAt ?? '').length > 0
     // 可打断性：主人消息已在队列，或期间已有用户输入事件 → 已被叫醒（每圈必留痕）
     // 宿主 0.1.5 公共 Inbox 接口未声明 hasPending（运行期有、类型无）——用公共 nextTurn/nextStep 等价判断
+    // 2026-12-05（lh-05b20e65）：跳过时把 inbox 形状一并留痕。只记 reason 文本时，
+    // 「队列里那条消息是谁放的」永远查不出来——而它恰恰决定这是「真打断」还是「自锁」。
     if (!stalled && (agent.inbox?.nextTurn.length ?? 0) + (agent.inbox?.nextStep.length ?? 0) > 0) {
-      notePaceSkip(at, sid, '主人消息已在队列（已被叫醒）')
+      notePaceSkip(at, sid, '主人消息已在队列（已被叫醒）· ' + describeInbox(agent))
       return
     }
     // 防御：agent.session 可能已 detach（agent 存活但 session 释放）——与上方 startSeq 同款保护。
