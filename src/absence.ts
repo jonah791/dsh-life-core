@@ -19,6 +19,9 @@
  * 判据单一真源（§5.22 规则 4）——同一件事不写两份，尤其当第二份还要多存一个状态字段时。
  */
 import type { LifeState } from './state.ts'
+// 复用它而不是新定义一个同义常量：两条判据（pace 的上界 / absence 的豁免范围）说的是**同一件事**——
+// 「工具能合法写进 lastScheduledDueAt 的最大值」。分别定义迟早会漂成两个数（§5.22 规则 4）。
+import { PACE_MAX_DUE_AHEAD_MINUTES } from './pace.ts'
 
 /** 触发阈值相对感知周期的倍数（缺省 2 ⇒ 周期 180min 时阈值 360min = 6 小时）。 */
 export const ABSENCE_DEFAULT_MULTIPLIER = 2
@@ -36,6 +39,11 @@ export interface AbsenceInput {
   cycleMinutes: number
   /** 阈值倍数（周期 × 倍数 = 触发门槛） */
   multiplier: number
+  /**
+   * 排定到期时刻（ISO；空串或省略 = 没有排程）。
+   * 用途：区分「我在等一个自己排定的圈」（合法等待，不该告警）与「我真的不在场」。
+   */
+  scheduledDueAt?: string
 }
 
 /** 判定结果（`reason` 一律非空——不告警也要说得出为什么）。 */
@@ -98,6 +106,27 @@ export function decideAbsenceAlert(input: AbsenceInput): AbsenceDecision {
       reason: '在场证据新鲜（缺席 ' + absentMinutes + ' 分钟 < 阈值 ' + thresholdMinutes + ' 分钟）',
     }
   }
+  // ⑤ 排定的圈还没到 ⇒ 这是**合法等待**，不是不在场（2026-12-11 实测误报）。
+  //    实测：周期 60min ⇒ 阈值 120min，而我排了一个 185 分钟后的感知圈
+  //    ⇒ 04:19 / 04:49 / 05:19 连报三条「爱丽丝长时间不在场」，而我一直醒着。
+  //    判据：豁免**只认工具能合法写出的排程范围**（≤ PACE_MAX_DUE_AHEAD_MINUTES）；
+  //    超出上界的 dueAt 不是正常排程（手改 / 时钟跳变）⇒ **落回告警**，不许拿它当挡箭牌。
+  //    ⚠ 假阴性边界：唤醒链断了会让「排定的圈根本不会来」，本豁免只管到 dueAt 过期为止——
+  //    过期后 lastActiveAt 仍然是旧的 ⇒ 照常告警。所以它盖不住真停摆，只盖住合法等待。
+  const dueRaw = (input.scheduledDueAt ?? '').trim()
+  if (dueRaw.length > 0) {
+    const dueAtMs = Date.parse(dueRaw)
+    if (!Number.isNaN(dueAtMs)) {
+      const aheadMinutes = (dueAtMs - input.nowMs) / 60_000
+      if (aheadMinutes > 0 && aheadMinutes <= PACE_MAX_DUE_AHEAD_MINUTES) {
+        return {
+          alert: false, absentMinutes, thresholdMinutes,
+          reason: '缺席 ' + absentMinutes + ' 分钟 ≥ 阈值，但我排定的感知圈还有 '
+            + Math.round(aheadMinutes) + ' 分钟才到（合法等待）——不告警',
+        }
+      }
+    }
+  }
   return {
     alert: true, absentMinutes, thresholdMinutes,
     reason: '超过阈值：缺席 ' + absentMinutes + ' 分钟 ≥ 阈值 ' + thresholdMinutes + ' 分钟（周期 ' + cycle + ' × ' + mult + '）——出外告警',
@@ -155,5 +184,6 @@ export function absenceInputFrom(state: LifeState, nowMs: number, multiplier: nu
     lastActiveAt: state.lastActiveAt ?? '',
     cycleMinutes: state.cycleMinutes,
     multiplier,
+    scheduledDueAt: state.lastScheduledDueAt ?? '',
   }
 }

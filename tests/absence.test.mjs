@@ -140,3 +140,25 @@ test('absenceInputFrom：state 缺字段时给空串（判定层会走「证据�
   assert.equal(i.lastActiveAt, '')
   assert.equal(decideAbsenceAlert(i).alert, false)
 })
+
+// ── 排定的圈（2026-12-11 实测：周期 60min ⇒ 阈值 120min，排 185 分钟的圈连报三条误报）──
+const ahead = (min) => new Date(T0 + min * MIN).toISOString()
+
+test('排定的圈还没到 ⇒ 合法等待，不告警（实测误报的正面样本）', () => {
+  // 缺席 500 分钟 ≥ 阈值 360 分钟，但我排的圈 185 分钟后才到——那是休息，不是停摆。
+  const d = decideAbsenceAlert(input(500, { scheduledDueAt: ahead(185) }))
+  assert.equal(d.alert, false, '合法等待被判成不在场——这正是 04:19/04:49/05:19 那三条误报的形态')
+  assert.match(d.reason, /合法等待/)
+})
+
+test('排定的圈已过期 ⇒ 照常告警（豁免不许盖住真停摆）', () => {
+  // 这是必须报的形态：唤醒链断了 ⇒ 圈根本没来 ⇒ dueAt 落在过去，而 lastActiveAt 还是旧的。
+  const d = decideAbsenceAlert(input(500, { scheduledDueAt: ahead(-30) }))
+  assert.equal(d.alert, true, 'dueAt 已过期却仍不告警 ⇒ 豁免盖住了真停摆')
+})
+
+test('尸体：dueAt 超出工具合法上界（>7 天）⇒ 不算豁免，落回告警', () => {
+  // 手改 / 时钟跳变能往这个字段写任意值；拿一个不可信的排程当挡箭牌等于关掉这条告警。
+  const d = decideAbsenceAlert(input(500, { scheduledDueAt: ahead(30 * 24 * 60) }))
+  assert.equal(d.alert, true, '30 天后的 dueAt 不是工具能合法排出的值，必须照常告警')
+})
