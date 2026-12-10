@@ -17,6 +17,7 @@ import {
   PACE_STALL_AFTER_SKIPS,
   PACE_HEALTHY,
   PACE_MAX_DUE_AHEAD_FACTOR,
+  PACE_MAX_DUE_AHEAD_MINUTES,
 } from '../lib/pace.js'
 
 const NOW = Date.parse('2026-09-12T12:57:00.000Z')
@@ -150,9 +151,11 @@ test('尸体：cycleMinutes = 0 / 负数 / NaN / Infinity ⇒ 停摆告警（旧
   }
 })
 
-// 尸体样本 2：**排定到期远在未来** —— 旧实现被「尊重手动安排」闸门永久挡住且无任何信号。
-test('尸体：dueAt 远在未来（超过 周期 × 2）⇒ 停摆告警', () => {
-  const due = new Date(STALL_T0 + 10 * 3600_000).toISOString()   // 领先 10h > 180min×2=6h
+// 尸体样本 2：**排定到期远在未来到工具都写不出** —— 旧实现被「尊重手动安排」闸门永久挡住且无任何信号。
+// ⚠ 2026-12-10 改：原样本是「领先 10h」，但 `life_sleep` 能合法写 10080min(7d)，
+//   所以 10h 属**合法排程**、不该告警。真腐化是「超过工具能写出的最大值」。
+test('尸体：dueAt 远在未来（超过工具最大排程 10080min）⇒ 停摆告警', () => {
+  const due = new Date(STALL_T0 + 300 * 3600_000).toISOString()   // 领先 300h > 10080min = 168h
   const d = decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: due })
   assert.equal(d.stalled, true)
   assert.equal(d.code, 'due-too-far')
@@ -167,16 +170,40 @@ test('尸体：dueAt 不可解析 ⇒ 停摆告警（不静默吞掉坏值）', 
   assert.match(d.alarm, /not-a-date/)
 })
 
-test('边界：dueAt 恰好 = 周期 × 2 ⇒ 不停摆（> 才算超界）；多 1 秒 ⇒ 停摆', () => {
-  const limit = 180 * 60_000 * PACE_MAX_DUE_AHEAD_FACTOR
+// ★ 回归（2026-12-10 实测误报）：合法的远期安排不得告警。
+//   现场：21:59「主人已 3h8m 未发言 ⇒ 自我安排 240 分钟后」，周期 60min ⇒ 旧上界 120min
+//   ⇒ 22:15 / 22:45 各出一次外告警（`life-core-pace-stall`），两次全是假警报。
+test('回归：主动排 240 分钟（周期 60min）⇒ 不停摆（合法的低打扰安排）', () => {
+  const due = new Date(STALL_T0 + 240 * 60_000).toISOString()
+  assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 60, dueAt: due }).stalled, false)
+})
+
+test('回归：睡眠 5 小时（周期 60min）⇒ 不停摆', () => {
+  const due = new Date(STALL_T0 + 5 * 3600_000).toISOString()
+  assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 60, dueAt: due }).stalled, false)
+})
+
+test('边界（缺省上界）：恰好 = 工具最大排程 10080min ⇒ 不停摆；多 1 秒 ⇒ 停摆', () => {
+  const limit = PACE_MAX_DUE_AHEAD_MINUTES * 60_000
   assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: new Date(STALL_T0 + limit).toISOString() }).stalled, false)
   assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: new Date(STALL_T0 + limit + 1000).toISOString() }).stalled, true)
 })
 
-test('上界随周期走：周期改小 ⇒ 同一个 dueAt 从「合法」变「超界」', () => {
+test('边界（显式覆盖 maxDueAheadFactor）：仍按 周期 × factor 判定', () => {
+  const limit = 180 * 60_000 * PACE_MAX_DUE_AHEAD_FACTOR
+  assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: new Date(STALL_T0 + limit).toISOString(), maxDueAheadFactor: PACE_MAX_DUE_AHEAD_FACTOR }).stalled, false)
+  assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: new Date(STALL_T0 + limit + 1000).toISOString(), maxDueAheadFactor: PACE_MAX_DUE_AHEAD_FACTOR }).stalled, true)
+})
+
+test('上界与周期无关（2026-12-10 修正）：周期 30 排 90 分钟仍合法', () => {
+  // 原测试叫「上界随周期走」，断言「周期改小 ⇒ 同一个 dueAt 从合法变超界」。
+  // ⚠ 那条性质本身是错的：90 分钟是我主动排的（life_core_schedule 允许到 1440 分钟），
+  //   周期长短并不改变「这个时刻会不会到来」⇒ 不该因为它离得远就判腐化。
+  //   现上界取 max(周期 × factor, 工具最大排程)，周期 30 时仍是 10080 分钟。
   const due = new Date(STALL_T0 + 90 * 60_000).toISOString()
   assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: due }).stalled, false)
-  assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 30, dueAt: due }).stalled, true)
+  assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 30, dueAt: due }).stalled, false,
+    '周期大小不该把合法排程判成腐化——那正是 2026-12-10 误报的成因')
 })
 
 test('已过期的 dueAt（过去时刻）⇒ 不停摆（该醒就醒，是 tick 的职责，不是判据的）', () => {
@@ -190,10 +217,17 @@ test('上界倍数覆盖：maxDueAheadFactor=0.5 ⇒ 领先 2 小时即告警', 
   assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: due, maxDueAheadFactor: 1 }).stalled, false)
 })
 
-test('尸体：maxDueAheadFactor 非法（0/负/NaN）⇒ 回退到缺省常量，不变成「永不告警」', () => {
-  const due = new Date(STALL_T0 + 10 * 3600_000).toISOString()
+test('尸体：maxDueAheadFactor 非法（0/负/NaN）⇒ 退回「工具合法上界」，不变成永不告警', () => {
+  // 语义（2026-12-11 修）：上界 = max(周期 × factor, 10080min)，后者是 life_sleep 能合法排出的最大值。
+  // ⇒ 「非法 factor」的正确期望是「退回工具上界」，不是「退回周期 × 2」：
+  //   坏输入必须是 8 天（> 7 天），不能是 10 小时——10 小时的排程本来就合法（sleep 能排 5 小时），
+  //   拿它当坏样本，测的其实是「上界有没有被误放大到 7 天」这件事本身。
+  const tooFar = new Date(STALL_T0 + 8 * 24 * 3600_000).toISOString()
+  const legal = new Date(STALL_T0 + 6 * 24 * 3600_000).toISOString()
   for (const bad of [0, -3, Number.NaN]) {
-    const d = decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: due, maxDueAheadFactor: bad })
-    assert.equal(d.stalled, true, 'factor=' + String(bad) + ' 竟回退成永不告警')
+    assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: tooFar, maxDueAheadFactor: bad }).stalled, true,
+      'factor=' + String(bad) + ' 让 8 天的排程逃过腐化判定（上界被推成无穷）')
+    assert.equal(decidePaceStall({ nowMs: STALL_T0, cycleMinutes: 180, dueAt: legal, maxDueAheadFactor: bad }).stalled, false,
+      'factor=' + String(bad) + ' 把 6 天的合法排程判成腐化')
   }
 })

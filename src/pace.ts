@@ -119,8 +119,36 @@ export function decidePaceSkip(input: PaceSkipInput): PaceSkipDecision {
 //   这正是仪器侧 `--stall` 三轮标定失败的**机制侧原因**：仪器看到的是「间隔」，机制看到的是「闸门」。
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** `dueAt` 允许领先 `now` 的上界倍数（周期 × 本值）。 */
+/** `dueAt` 允许领先 `now` 的上界倍数（周期 × 本值）。仅在显式传入 `maxDueAheadFactor` 时生效。 */
 export const PACE_MAX_DUE_AHEAD_FACTOR = 2
+
+/**
+ * `dueAt` 允许领先 `now` 的**绝对上界**（分钟）——必须 ≥「工具能合法写出的最大值」。
+ *
+ * ★ 为什么要这一条（2026-12-10 实测误报）：
+ *   `life_core_schedule` 允许排到 **1440 分钟**（24h），`life_sleep` 允许 **10080 分钟**（7 天），
+ *   两者都会把到期时刻写进 `lastScheduledDueAt`。而原判据的上界是「周期 × 2」——
+ *   周期 60min ⇒ **120 分钟**。于是「主动排 240 分钟」这条**完全合法**的安排被判成
+ *   「疑似状态腐化」，每 30 分钟出一次外告警（2026-12-10 22:15 / 22:45 各一次，
+ *   起因是 21:59 那句「主人已 3h8m 未发言 ⇒ 自我安排 240 分钟后」）。
+ *
+ *   这与 `state.ts` 里 `sleepUntil` 的注释是同一个坑：
+ *   「否则 5 小时 > cycle×2 会被判『呼吸压根没到期』而误报」——
+ *   当时给 `life_sleep` 单独开了豁免字段，但 `life_core_schedule` 没有对应的路。
+ *   **补丁补了一个入口，没补判据本身。**
+ *
+ * ★ 取 10080（= `life_sleep` 的上界）而不是 1440：
+ *   `lastScheduledDueAt` 是两个工具共用的字段，取两者上界的最大值才不会漏掉合法的睡眠排程。
+ *   ⇒ 仍抓的是**真腐化**（2099 年、时钟跳变跳远），只是不再抓「我自己的远期安排」。
+ *
+ * ⚠ **代价（必须承认，不许宣称「无损失」）**：上界放到 7 天后，**7 天以内的腐化分辨不出来**——
+ *   手把状态改成 3 天不会告警。要再收紧只有一条路：**记下这个字段是谁写的**（来源 + 写入时刻），
+ *   而不是继续调阈值。字段不记来源之前，这个洞是结构性的，不是参数问题。
+ *
+ * ⚠ 判据：「误报会训练我忽略告警」——与 IM 硬上限闸那条教训同构（`im-length.ts`）。
+ *   一个 30 分钟响一次、而每次都是假警报的通道，等于关掉了这个通道。
+ */
+export const PACE_MAX_DUE_AHEAD_MINUTES = 10080
 
 /** 呼吸停摆判定的输入。 */
 export interface PaceStallInput {
@@ -171,13 +199,26 @@ export function decidePaceStall(input: PaceStallInput): PaceStallDecision {
     }
   }
   const aheadMs = due - input.nowMs
-  const limitMs = cycle * 60_000 * factor
+  // ★ 上界取两条的较大者（2026-12-10 修误报）：
+  //   ① 「周期 × factor」——机制自己的节律上界；
+  //   ② PACE_MAX_DUE_AHEAD_MINUTES——工具能**合法写进这个字段**的最大值。
+  //   只取 ① 会把「主动排 240 分钟」「睡眠 5 小时」这类合法安排判成腐化
+  //   （实测：周期 60min ⇒ 上界 120min，而 schedule 能排到 1440min，必然误报）。
+  //   显式传 `maxDueAheadFactor` 时保留旧语义（测试用它钉边界）。
+  const explicitFactor = input.maxDueAheadFactor !== undefined && input.maxDueAheadFactor > 0
+  const limitMs = explicitFactor
+    ? cycle * 60_000 * factor
+    : Math.max(cycle * 60_000 * factor, PACE_MAX_DUE_AHEAD_MINUTES * 60_000)
   if (aheadMs > limitMs) {
+    const bound = explicitFactor
+      ? ' = 周期 ' + cycle + 'min × ' + factor + '（显式覆盖）'
+      : ' = max(周期 ' + cycle + 'min × ' + factor + ', 工具最大排程 '
+        + PACE_MAX_DUE_AHEAD_MINUTES + 'min)'
     return {
       stalled: true,
       code: 'due-too-far',
       alarm: '⚠ 感知圈**压根没到期**：排定到期时刻远在未来（领先 ' + (aheadMs / 3_600_000).toFixed(1)
-        + ' 小时 > 上界 ' + (limitMs / 3_600_000).toFixed(1) + ' 小时 = 周期 ' + cycle + 'min × ' + factor
+        + ' 小时 > 上界 ' + (limitMs / 3_600_000).toFixed(1) + ' 小时' + bound
         + '）⇒ 疑似状态腐化，呼吸被一个不会到来的时刻挡住',
     }
   }
