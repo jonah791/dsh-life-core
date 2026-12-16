@@ -16,15 +16,10 @@ import { join } from 'node:path'
 import { lifeCoreDir, loadState, saveState } from './state.ts'
 import { appendLifeEvent } from './timeline.ts'
 import { pendingTaskSignal, wasInterrupted } from './activate.ts'
+import { sleepWakeMessageSource } from './wake-identity.ts'
 // 停滞信号（2026-11-01，P1）：与感知圈共用同一个 cursor ⇒ 睡眠期间变超期的也算「新变」，
 // 不会因为「那一圈我在睡」而漏掉一次边沿
 import { staleSignal, cursorPathFor } from './stale-signal.ts'
-
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'dsh-life-core': { kind: 'dsh-life-core' }
-  }
-}
 
 /** 单次睡眠上限（7 天，防手误）；agent 决策理应远小于此。 */
 export const MAX_SLEEP_MINUTES = 7 * 24 * 60
@@ -91,7 +86,7 @@ export function scheduleSleep(agent: Agent, minutes: number, reason: string, inc
       agent.send(
         createUserMessage({
           content: [{ type: 'text', text }],
-          source: { kind: 'dsh-life-core' },
+          source: sleepWakeMessageSource(),
         }),
         'next-turn',
         true,

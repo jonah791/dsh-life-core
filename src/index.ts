@@ -19,9 +19,11 @@ import { join } from 'node:path'
 import { loadState, saveState, editSelf, lifeCoreDir } from './state.ts'
 import { appendLifeEvent, readTimeline, rotateTimeline, type LifeEventKind } from './timeline.ts'
 import { installLifeInject } from './inject.ts'
-import { scheduleSelfTurn, markSelfTurnDone, type EvolutionSignalProvider, type EvolutionWakeSignal, type SelfRewriteSignalProvider, type SelfRewriteWakeSignal } from './activate.ts'
+import { scheduleSelfTurn, type EvolutionSignalProvider, type EvolutionWakeSignal, type SelfRewriteSignalProvider, type SelfRewriteWakeSignal } from './activate.ts'
 // 唤醒回执判定（2026-10-06 t-9262ec22：「已发出」≠「已执行」）
 import { decideWakeAck, WAKE_ACK_TIMEOUT_MS } from './wake-ack.ts'
+// 投递身份与精确确认（2026-12 · v0.3.0：任意同 kind 消息不得清 pending；「写入日志并进入本轮」≠ 模型已消费）
+import { confirmSelfTurnDelivery, queuedSelfTurnDeliveryIds } from './wake-identity.ts'
 // 圈投递目标选举（2026-09-13 主人：「感知圈怎么发到别的会话了」）——见 src/target.ts 头部事故注释
 import { electCircleTarget } from './target.ts'
 import { MAX_SLEEP_MINUTES, scheduleSleep, getSleepPlan, readIncident, fmtIsoClock } from './sleep.ts'
@@ -302,32 +304,36 @@ export function apply(ctx: Context, config: Config): void {
   // 会话活跃度跟踪：user 消息到达 → 更新 idle 基线；并记住主会话 id（冷启动自救锚点）
   const lastActiveBy = new Map<string, number>()
   ctx.on('session/event', (session, event) => {
-    const ev = event as { type?: string; data?: { source?: { kind?: string } } }
+    const ev = event as { type?: string; data?: unknown }
     if (ev.type !== 'user/message') return
     lastActiveBy.set(session.id, Date.now())
+    const state = loadState()
+    const at = new Date().toISOString()
+    // 2026-12（v0.3.0 投递身份契约）：**只有精确匹配 active pending** 的 user/message
+    // （purpose='self-turn'、deliveryId、宿主 data.id、sessionId 全等）才确认投递：
+    // 只移除该条、只做一次健康副作用（见 wake-identity.ts 的 confirmSelfTurnDelivery）。
+    // 确认含义 = 该消息已被宿主 step 认领并**写入会话日志、进入本轮**（buildRequest 之前）；
+    // 不是「模型已消费/已完成」。同 kind 的存在注入/睡眠唤醒、legacy 消息、旧 ID、
+    // 缺字段/错 session/错 messageId 或 source 丢失一律不确认。
+    const confirmed = confirmSelfTurnDelivery(state, ev, session.id, at)
     // 只记主会话（root，delegationDepth 0 或缺省）——子代理会话不作为自救锚点
     const depth = (session as unknown as { header?: { delegationDepth?: number } }).header?.delegationDepth
     const isMain = depth === undefined || depth === 0
-    if (ev.data?.source?.kind === 'dsh-life-core') {
-      // 2026-10-06 修复（t-9262ec22：06:29 唤醒发出后 3h04m 零重试零告警）：
-      // 自我感知圈的消息**真的落进会话** = 那一圈真的被执行了。这是远比 agent.send 强的
-      // 在场证据（send 只证明「调用发生」；落进会话证明「送达且被处理」）。
-      // 接线效果：确认投递（清 pendingWakeAt）+ 刷新 lastActiveAt + 清停摆痕迹。
-      // 旧实现从无此接线 ⇒ markSelfTurnDone 是死代码 ⇒「投递了但没人消费」不可观测。
-      markSelfTurnDone('自我感知圈已落地并开始处理（投递确认）')
-    } else {
-      const state = loadState()
-      state.idleMinutes = 0
-      // 2026-09-11 修复：任何 user/message（含**守护唤醒**注入的「web 已拉起」/「web 已重启」）
-      // 都是我「在场」的证据——必须刷新 lastActiveAt。否则启动自检只认自我感知圈，
-      // 会在我明明被反复唤醒、一直在工作的情况下误判「N 分钟无感知」并多余补圈。
-      state.lastActiveAt = new Date().toISOString()
+    if (isMain) state.lastMainSessionId = session.id
+    if (confirmed !== null) {
       saveState(state)
-    }
-    if (isMain) {
-      const st = loadState()
-      st.lastMainSessionId = session.id
-      saveState(st)
+      appendLifeEvent({
+        at,
+        kind: 'self-turn',
+        summary: '自我感知圈唤醒已写入会话日志并进入本轮（投递确认 delivery=' + confirmed.deliveryId + '）',
+        ref: session.id,
+      })
+    } else {
+      // 非匹配 user/message 仍是一般在场证据（含存在注入/睡眠唤醒/普通对话）：刷新 idle 基线与
+      // lastActiveAt，但**绝不动 pending、不归零停摆痕迹**——那只有精确投递确认才做。
+      state.idleMinutes = 0
+      state.lastActiveAt = at
+      saveState(state)
     }
   })
 
@@ -472,19 +478,26 @@ export function apply(ctx: Context, config: Config): void {
         // 观测绝不反噬主流程（§5.24）；上面的 try 已覆盖，这层是双保险。
       }
       // 2026-10-06 修复（t-9262ec22）：**投递回执检查 —— 它优先于周期闸门**。
-      // 判据：「投递后超过 WAKE_ACK_TIMEOUT_MS 仍无任何在场证据」⇒ 那一圈根本没被执行。
+      // 判据（v0.3.0）：「某条 pending 投递超过 WAKE_ACK_TIMEOUT_MS 仍未获精确匹配的确认，且不是
+      // 仍合法排在运行中 agent 的 durable inbox 里」⇒ 那条消息没有写入会话日志/进入本轮
+      // （泛 lastActiveAt 与其他消息活动不再豁免——见 wake-ack.ts）。
       // 此时**不能**让周期闸门压着重试——旧实现正是如此（lastSelfTurnAt 在投递时就被推后
       // ⇒ 要等整整一个周期才再试），实测静默 3h04m 零重试零告警。
+      // queued 只是「仍在运行中 agent 的 inbox（nextTurn/nextStep）里排队」的观测：不算 missed，
+      // 但绝不是确认（pending 不清、不算健康副作用）；agent 不存在/idle/消息不在队列 → 照常超时 missed。
+      const queuedDeliveryIds = queuedSelfTurnDeliveryIds(state.pendingWakes, listAgents())
       const ack = decideWakeAck({
         nowMs,
+        pendingWakes: state.pendingWakes,
         pendingWakeAt: state.pendingWakeAt ?? '',
-        lastActiveAt: state.lastActiveAt ?? '',
         ackTimeoutMs: WAKE_ACK_TIMEOUT_MS,
+        queuedDeliveryIds,
       })
       const wakeMissed = ack.kind === 'missed'
       if (wakeMissed) {
         // 告警抑制：每 tick（5min）都写会刷屏——30 分钟一条足够响亮又不淹时间线。
-        // 重发本身**不抑制**（每轮重发都会推进 pendingWakeAt，形成有界重试 ~15 分钟一次）。
+        // 重发本身**不抑制**：非 queued 超时才重试，每次是新 deliveryId 尝试、全局旧 pending 被替代；
+        // 但重试仍受 scheduleSelfTurn 的 inbox / 交互闸门约束（可能 skip，不承诺固定 15 分钟一次）。
         const lastMissedMs = state.lastWakeMissedAt ? Date.parse(state.lastWakeMissedAt) : 0
         if (lastMissedMs === 0 || nowMs - lastMissedMs > 30 * 60_000) {
           const st = loadState()
@@ -529,7 +542,7 @@ export function apply(ctx: Context, config: Config): void {
         return
       }
       const reason = wakeMissed
-        ? '唤醒未被消费（投递 ' + Math.round(ack.waitedMs / 60_000) + ' 分钟无回执）——越过周期闸门重发'
+        ? '唤醒未获投递确认（非 queued 且超时 ' + Math.round(ack.waitedMs / 60_000) + ' 分钟无回执）——越过周期闸门重发'
         : '恒定感知周期 ' + cycle + ' 分钟到期（我的呼吸频率）'
       // 到期唤醒（scheduleSelfTurn 内部会做可打断性检查：对话中则跳过，下次再试）
       scheduleSelfTurn(main, 0, reason, config.taskboardFile, evolutionSignal, selfRewriteSignal)

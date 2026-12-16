@@ -11,12 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { loadState, recordTurn } from './state.ts'
 import { isUserSession } from './target.ts'
 import type { ProgressRef } from './index.ts'
-
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'dsh-life-core': { kind: 'dsh-life-core' }
-  }
-}
+import { existenceInjectMessageSource } from './wake-identity.ts'
 
 export const SELF_TURN_MARK = '[life-core] 自我感知'
 
@@ -97,7 +92,7 @@ export function installLifeInject(ctx: Context): void {
 
     const msg = createUserMessage({
       content: [{ type: 'text', text }],
-      source: { kind: 'dsh-life-core' },
+      source: existenceInjectMessageSource(),
     })
     return { ...decision, messages: [...decision.messages, msg] }
   }) as any, { prepend: true })

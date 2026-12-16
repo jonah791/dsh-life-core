@@ -57,14 +57,32 @@ export interface LifeState {
   /** 最近一次跳过的原因（供停摆告警与事后诊断引用） */
   paceLastSkipReason: string
   /**
-   * 最近一次**投递**自我唤醒的时刻（ISO；空串 = 没有待确认的投递）。
+   * 待确认投递的结构化列表（v0.3.0 投递身份契约）。
+   *
+   * 每条 = 一次**实际发送尝试**（不是安排、不是定时器）；只有 source 同时匹配
+   * kind/purpose='self-turn'/deliveryId 且宿主 user/message 的 data.id 与 sessionId
+   * 都匹配的条目才会被移除（判定见 wake-identity.ts）。重复事件幂等；旧 ID、
+   * legacy 消息、缺字段/伪造形状一律不清。
+   *
+   * 多尝试规则（v0.3.0 复审）：**全局至多一条 active**——任何新尝试直接替代全部旧条目
+   * （含异会话；旧消息迟到无法确认新尝试）。避免旧会话的 pending 被取消/会话消失后，
+   * paceTimer 因它永久超时向当前唯一 main 反复重发。
+   */
+  pendingWakes: PendingWake[]
+  /**
+   * **兼容镜像 / 旧版 legacy 字段**（ISO；空串 = 没有待确认的投递）。
+   *
+   * 结构化列表非空时它是最新一条 active 的 `sentAt`（只读兼容：旧监控/旧状态）；
+   * 列表为空而它非空 = 升级前遗留的 legacy pending（没有任何投递身份，只能等超时
+   * missed 后由新 ID 重试替代，绝不被旧形态消息确认）。
    *
    * 2026-10-06 新增（t-9262ec22：06:29 唤醒发出后 3h04m 零重试零告警）：
    * `agent.send(...)` 只是**投递**，不是执行。旧实现在 send 之后立刻刷新
    * `lastActiveAt` 并清空 `paceSkipStreak`/`paceStalledAt` ⇒ 投递被当成在场与执行证据
    * ⇒ 「投递了但没人消费」这种失败形态**原理上不可观测**。
-   * 现改为：投递只记本字段；**真正确认只由「消息真的落进会话」产生**（见 activate.ts
-   * `markSelfTurnDone` 与 index.ts 的 `session/event` 接线）。
+   * v0.3.0：投递只登记 pendingWakes 与镜像；**唯一确认** = index.ts 的 `session/event`
+   * 与 active pending 精确匹配（见 wake-identity.ts 的 `confirmSelfTurnDelivery`），
+   * 含义是「消息已写入会话日志并进入本轮」，不是模型已消费。
    */
   pendingWakeAt: string
   /**
@@ -96,6 +114,18 @@ export interface LifeState {
   /** 存在纪元开始时间 */
   bornAt: string
   updatedAt: string
+}
+
+/** 一次 self-turn 实际发送尝试的待确认记录（deliveryId 随机一次性，messageId 为宿主 message.id）。 */
+export interface PendingWake {
+  readonly deliveryId: string
+  readonly messageId: string
+  readonly purpose: 'self-turn'
+  readonly sessionId: string
+  /** 投递时刻（ISO；发送前落盘） */
+  readonly sentAt: string
+  /** 连续尝试序号（1 起；全局单 active，新尝试替代旧条目） */
+  readonly attempt: number
 }
 
 /** 自我模型：我的角色/偏好/价值权重——不是铁律，是「现在的我」的宣言 */
@@ -163,6 +193,7 @@ export function loadState(): LifeState {
     paceStalledAt: '',
     paceLastSkipReason: '',
     pendingWakeAt: '',
+    pendingWakes: [],
     lastWakeMissedAt: '',
     lastMainSessionId: '',
     self: { ...DEFAULT_SELF, concerns: [...DEFAULT_SELF.concerns], values: { ...DEFAULT_SELF.values } },
@@ -175,6 +206,7 @@ export function loadState(): LifeState {
       const merged: LifeState = {
         ...base,
         ...saved,
+        pendingWakes: Array.isArray(saved.pendingWakes) ? saved.pendingWakes : [],
         todayTurns: saved.todayTurns ?? 0,
         todayDate: saved.todayDate ?? today(),
         self: {

@@ -9,20 +9,15 @@
  * 复用 dsh-agent-life 的自我唤醒模式（agent.send + next-turn）。
  */
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { readFileSync } from 'node:fs'
-import { loadState, saveState } from './state.ts'
+import { loadState, saveState, type LifeState, type PendingWake } from './state.ts'
 import { appendLifeEvent } from './timeline.ts'
 import { SELF_TURN_MARK } from './inject.ts'
-import { decidePaceSkip, PACE_HEALTHY } from './pace.ts'
+import { decidePaceSkip } from './pace.ts'
+import { isMessageInAgentInbox, newDeliveryId, nextAttemptNumber, registerPendingAttempt, selfTurnMessageSource } from './wake-identity.ts'
 // 停滞信号（2026-11-01，P1）：边沿触发，只报「新变超期」——见 src/stale-signal.ts 头注
 import { staleSignal, cursorPathFor } from './stale-signal.ts'
-
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'dsh-life-core': { kind: 'dsh-life-core' }
-  }
-}
 
 /**
  * 跳过一支自我感知圈：退避 + 停摆告警（2026-09-12 修复）。
@@ -196,6 +191,150 @@ export function pendingTaskSignal(boardFile: string): string | undefined {
 const timers = new Map<string, NodeJS.Timeout>()
 const planned = new Map<string, SelfPlan>()
 
+/** 一次 self-turn 实际发送尝试的结果（deliveryId 即本次尝试的一次性身份）。 */
+export interface SelfTurnDeliveryResult {
+  readonly ok: boolean
+  readonly deliveryId: string
+  readonly messageId?: string
+  readonly error?: string
+  /** send 抛错但消息实际已在 agent 的 durable inbox（pending 保留待确认，未撤销） */
+  readonly queued?: boolean
+  /** 仅当读回确认 pending 列表已恢复为发送前状态（无本次 deliveryId 且镜像一致）才为 true */
+  readonly rolledBack?: boolean
+}
+
+/** 测试可注入的 IO 依赖（缺省用真实 state/timeline/console；用于先落盘/回滚自证的故障注入） */
+export interface SelfTurnDeliveryDeps {
+  readonly loadState?: () => LifeState
+  readonly saveState?: (state: LifeState) => void
+  readonly appendEvent?: typeof appendLifeEvent
+  readonly warn?: (msg: string) => void
+}
+
+/**
+ * 一次 self-turn **实际发送尝试**的事务（v0.3.0 投递身份契约）：
+ *   ① 生成随机一次性 deliveryId；createUserMessage，source = kind + purpose:'self-turn' + deliveryId
+ *   ② 把 pending（deliveryId/messageId/sessionId/sentAt/attempt）**先**原子落盘并读回自证
+ *   ③ 才 `agent.send(msg, 'next-turn', true)`（入队 ≠ 确认；确认只由 wake-identity 的精确匹配产生）
+ *   ④ send 同步抛错：
+ *      - 若消息实际已出现在 agent.inbox.nextTurn/nextStep：**不撤销**本次 pending（消息可能已入队），
+ *        保留新条目待确认并记 lastSelfTurnAt；
+ *      - 否则恢复发送前的 pending 状态，且**读回自证**恢复成功才 rolledBack=true（saveState 吞错时
+ *        不得伪称已撤销）；失败时间线 + warn（不抛）
+ *   ⑤ 成功后只记圈节律 `lastSelfTurnAt`——不刷 `lastActiveAt`、不清停摆痕迹、不写确认
+ *
+ * @param agent - 目标会话的 agent
+ * @param body - 唤醒正文（只作模型可见内容，不参与身份判定）
+ * @param reason - 本次唤醒原因（写入发出留痕）
+ * @param at - 本次尝试时刻（ISO；与 pending.sentAt 一致，重试不影响已发次数）
+ * @param withEvolutionSignal - 是否携带了进化核心联动段（仅影响留痕文案）
+ * @param deps - 可选 IO 覆盖（测试注入故障用）
+ */
+export function deliverSelfTurnWake(
+  agent: Agent,
+  body: string,
+  reason: string,
+  at: string,
+  withEvolutionSignal = false,
+  deps: SelfTurnDeliveryDeps = {},
+): SelfTurnDeliveryResult {
+  const load = deps.loadState ?? loadState
+  const save = deps.saveState ?? saveState
+  const appendEvent = deps.appendEvent ?? appendLifeEvent
+  const warn = deps.warn ?? ctxLoggerWarn
+  const sid = String(agent?.id ?? '')
+  const deliveryId = newDeliveryId()
+  let message: UserMessage | undefined
+  let beforeWakes: PendingWake[] | undefined
+  let beforeMirror: string | undefined
+  let registered = false
+  try {
+    message = createUserMessage({
+      content: [{ type: 'text', text: body }],
+      source: selfTurnMessageSource(deliveryId),
+    })
+    const state = load()
+    beforeWakes = state.pendingWakes.map((p) => ({ ...p }))
+    beforeMirror = state.pendingWakeAt
+    registerPendingAttempt(state, {
+      deliveryId,
+      messageId: message.id,
+      purpose: 'self-turn',
+      sessionId: sid,
+      sentAt: at,
+      attempt: nextAttemptNumber(state.pendingWakes),
+    })
+    save(state)
+    // 落盘自证：saveState 内部吞错——读回确认 pending 真在盘上，才允许把消息发出去
+    const persisted = load()
+    if (!persisted.pendingWakes.some((p) => p.deliveryId === deliveryId && p.messageId === message?.id)) {
+      throw new Error('pending wake persistence not visible after save')
+    }
+    registered = true
+    agent.send(message, 'next-turn', true)
+  } catch (error) {
+    const text = String(error)
+    const inInbox = message !== undefined && isMessageInAgentInbox(agent, message.id)
+    if (inInbox) {
+      // send 抛错但消息实际已入队：不得撤销本次 pending / 恢复旧条（旧条已被新尝试替代）
+      try {
+        const st = load()
+        st.lastSelfTurnAt = at
+        save(st)
+      } catch { /* 持久化失败由下方时间线留痕承担 */ }
+      warn('self-turn send threw but message is queued: ' + text)
+      appendEvent({
+        at,
+        kind: 'self-turn',
+        summary: '自我感知圈触发异常但消息已在队列（delivery=' + deliveryId + '，'
+          + (registered ? 'pending 保留待确认，未撤销' : 'pending 落盘未自证') + '）：' + text,
+        ref: sid,
+      })
+      return { ok: false, deliveryId, messageId: message?.id, error: text, queued: true, rolledBack: false }
+    }
+    let rolledBack = false
+    if (registered && beforeWakes !== undefined && beforeMirror !== undefined) {
+      try {
+        const st = load()
+        st.pendingWakes = beforeWakes
+        st.pendingWakeAt = beforeMirror
+        save(st)
+        // 读回自证：saveState 吞错时不能凭「调用过 saveState」就宣称已撤销
+        const check = load()
+        rolledBack = check.pendingWakeAt === beforeMirror
+          && !check.pendingWakes.some((p) => p.deliveryId === deliveryId)
+          && JSON.stringify(check.pendingWakes) === JSON.stringify(beforeWakes)
+      } catch { rolledBack = false }
+    }
+    const stateNote = !registered
+      ? '发送未发生（pending 落盘未自证）'
+      : rolledBack ? 'pending 已撤销' : 'pending 撤销未确认（读回不一致）'
+    warn('self-turn send failed: ' + text)
+    appendEvent({
+      at,
+      kind: 'self-turn',
+      summary: '自我感知圈触发失败（delivery=' + deliveryId + '，' + stateNote + '）：' + text,
+      ref: sid,
+    })
+    return { ok: false, deliveryId, messageId: message?.id, error: text, queued: false, rolledBack }
+  }
+  const sentMessage = message
+  if (sentMessage === undefined) {
+    return { ok: false, deliveryId, error: 'message not created', rolledBack: false, queued: false }
+  }
+  // 投递≠在场/确认：只记圈节律（paceTimer 的周期闸门用它）；在场证据与确认各有专属入口
+  const after = load()
+  after.lastSelfTurnAt = at
+  save(after)
+  appendEvent({
+    at,
+    kind: 'self-turn',
+    summary: '自我感知圈触发：' + reason + '（自我唤醒已发出' + (withEvolutionSignal ? '，联动进化核心' : '') + '；待确认 delivery=' + deliveryId + '）',
+    ref: sid,
+  })
+  return { ok: true, deliveryId, messageId: sentMessage.id }
+}
+
 /** 安排一次自我感知圈（重复决策：旧安排作废，新决策生效） */
 export function scheduleSelfTurn(
   agent: Agent,
@@ -325,32 +464,17 @@ export function scheduleSelfTurn(
       return composeWakeBody(text, sections)
     }
 
-    try {
-      void buildBody().then((body) => {
-        agent.send(
-          createUserMessage({
-            content: [{ type: 'text', text: body }],
-            source: { kind: 'dsh-life-core' },
-          }),
-          'next-turn',
-          true,
-        )
-        appendLifeEvent({ at, kind: 'self-turn', summary: '自我感知圈触发：' + reason + '（自我唤醒已发出' + (evolutionSignal !== undefined ? '，联动进化核心' : '') + '）', ref: sid })
-        const st2 = loadState()
-        // 2026-10-06 修复（t-9262ec22：06:29 唤醒发出后 3h04m 零重试零告警）：**投递 ≠ 执行**。
-        // 旧实现在这里同时写 `lastActiveAt` 并清空停摆标记 ⇒「发出去了但没人消费」这种失败
-        // 在判据上完全不可见（absentMinutes 恒小 ⇒ 永不告警；痕迹被抹 ⇒ 事后无证）。
-        // 现在只记两件事：
-        //   ① 节律（lastSelfTurnAt）——paceTimer 的周期闸门用它，不刷会退化成 5 分钟紧转轮；
-        //   ② 待确认投递（pendingWakeAt）——由「消息真的落进会话」来确认（见 markSelfTurnDone）。
-        st2.lastSelfTurnAt = at
-        st2.pendingWakeAt = at
-        saveState(st2)
-      })
-    } catch (error) {
-      ctxLoggerWarn('self-turn send failed: ' + String(error))
+    // 2026-10-06 修复（t-9262ec22）：**投递 ≠ 执行**——发送只登记 pending 与节律（deliverSelfTurnWake），
+    // 确认只由 index.ts 的 session/event 精确匹配产生（wake-identity.ts）。
+    // 2026-12（v0.3.0）：buildBody 的异步失败/发送链路异常必须在这里收口（catch 留痕），
+    // 不得产生未处理拒绝；具体发送尝试的落盘/撤销由 deliverSelfTurnWake 负责。
+    const withEvolution = evolutionSignal !== undefined
+    void buildBody().then((body) => {
+      deliverSelfTurnWake(agent, body, reason, at, withEvolution)
+    }).catch((error) => {
+      ctxLoggerWarn('self-turn wake chain failed: ' + String(error))
       appendLifeEvent({ at, kind: 'self-turn', summary: '自我感知圈触发失败：' + String(error), ref: sid })
-    }
+    })
   }, minutes * 60_000))
 
   const plan: SelfPlan = { sessionId: sid, at: new Date(startedAt + minutes * 60_000).toISOString(), minutes, reason }
@@ -405,29 +529,4 @@ export function wasInterrupted(
 function ctxLoggerWarn(msg: string): void {
   // eslint-disable-next-line no-console
   console.warn('[dsh-life-core] ' + msg)
-}
-
-/**
- * 自我感知圈**真正执行**时调用：确认投递 + 刷新在场证据 + 清停摆痕迹。
- *
- * 2026-10-06 修复（t-9262ec22）：本函数自引入后**全插件零调用点**——唯一能证明
- * 「这圈真跑了」的入口从未接线，这正是「投递未被执行」在原理上不可观测的结构性根因。
- * 现在由 index.ts 的 `session/event` 接线：当一条 `source.kind === 'dsh-life-core'`
- * 的 user/message **真的落进会话**时调用（消息落地是远比 `agent.send` 强的在场证据）。
- * @param summary - 本圈摘要（写入存在时间线）
- */
-export function markSelfTurnDone(summary: string): void {
-  const state = loadState()
-  const at = new Date().toISOString()
-  state.idleMinutes = 0
-  // ① 投递已确认：清待确认标记（「未消费」的告警窗口随之关闭）
-  state.pendingWakeAt = ''
-  // ② 真实在场证据：只有走到这一步才算「我在场」——投递不算
-  state.lastActiveAt = at
-  // ③ 真执行是「机制在用」的证据：跳过计数与停摆标记在此归零（不再由投递归零）
-  state.paceSkipStreak = PACE_HEALTHY.paceSkipStreak
-  state.paceStalledAt = PACE_HEALTHY.paceStalledAt
-  state.paceLastSkipReason = PACE_HEALTHY.paceLastSkipReason
-  saveState(state)
-  appendLifeEvent({ at, kind: 'self-turn', summary })
 }
