@@ -49,7 +49,15 @@ export function shouldInjectInto(sessionId: string): boolean {
 
 export function installLifeInject(ctx: Context): void {
   const bySession = new Map<string, string>()
+  // 成功压缩替换上下文 ⇒ 本会话已注入的存在摘要丢失，下一 pre-step 需要重注；
+  // 只重注、不再次 recordTurn（同一小时重复计圈会把「今日第 N 圈」灌水）。
+  const replayPending = new Set<string>()
   const skippedLogged = new Set<string>()
+  ctx.on('session/event', (session: { id?: string }, event: { type?: string }) => {
+    if (event?.type !== 'compaction/summary') return
+    const sid = String(session?.id ?? '')
+    if (bySession.has(sid)) replayPending.add(sid)
+  })
   // DSH alpha.1 类型漂移（2026-09-04）：agent/pre-step 事件重载后 TS 无法匹配监听器签名，
   // 运行时契约未变——用宽松类型绕开重载匹配（lib 旧代码一直正常运行即证）
   ctx.on('agent/pre-step', (async (payload: any, next: any) => {
@@ -67,12 +75,16 @@ export function installLifeInject(ctx: Context): void {
     const now = new Date()
     const hourKey = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0')
       + '-' + String(now.getDate()).padStart(2, '0') + ' ' + String(now.getHours()).padStart(2, '0')
-    if (bySession.get(payload.agent.session.id) === hourKey) return decision
-    bySession.set(payload.agent.session.id, hourKey)
+    const recordedHour = bySession.get(sid)
+    const replay = replayPending.delete(sid) && recordedHour === hourKey
+    if (recordedHour === hourKey && !replay) return decision
 
     // 每一圈都留痕（存在连续性，落盘不注入）
     const state = loadState()
-    recordTurn(state)
+    if (recordedHour !== hourKey) {
+      bySession.set(sid, hourKey)
+      recordTurn(state)
+    }
 
     // 极简注入：宣言 + 状态一行 + 推进读数，不携带时间线历史
     // 2026-11-02 加第三段（自进化进 loop 的落点）：每轮都看见「距上次推进多久」。
