@@ -59,3 +59,39 @@ test('存在注入：成功压缩后重注且不重复计圈；失败压缩/别�
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('存在注入：压力压缩保留尾部且旧摘要仍可见时不重注，真正被替换掉才重注且不计圈', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lifecore-retained-'))
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = root
+  try {
+    const ctx = fakeCtx()
+    installLifeInject(ctx)
+    const pre = ctx.handlers.find((x) => x.event === 'agent/pre-step').fn
+    const visible = []
+    const session = { id: SID, deriveMessages: () => visible }
+    const stepOn = () => pre({ agent: { session } }, async () => ({ kind: 'enter', messages: [] }))
+
+    const first = await stepOn()
+    assert.equal(first.messages.length, 1, '首步注入存在摘要')
+    visible.push(first.messages[0])
+    assert.equal(loadState().todayTurns, 1, '第一次注入记一圈')
+
+    await emit(ctx, 'session/event', { id: SID }, { type: 'compaction/summary', data: {} })
+    assert.equal((await stepOn()).messages.length, 0, '旧摘要仍在可见尾部，不得再注一条')
+    assert.equal(loadState().todayTurns, 1, '未重注也不计圈')
+
+    visible.length = 0
+    await emit(ctx, 'session/event', { id: SID }, { type: 'compaction/summary', data: {} })
+    const replay = await stepOn()
+    assert.equal(replay.messages.length, 1, '旧摘要已被替换出表层后重注一次')
+    assert.match(replay.messages[0].content[0].text, /今日第 1 圈/, '重注沿用当前圈数，不灌水')
+    assert.equal(loadState().todayTurns, 1, '重注不得再次 recordTurn')
+    visible.push(replay.messages[0])
+    assert.equal((await stepOn()).messages.length, 0, '重注后恢复去重')
+  } finally {
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+    rmSync(root, { recursive: true, force: true })
+  }
+})

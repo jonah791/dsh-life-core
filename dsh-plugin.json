@@ -3,7 +3,7 @@
   "manifestVersion": "0.1.0",
   "id": "com.jonah791.life-core",
   "name": "dsh-life-core",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "apiVersion": ">=0.1.0 <0.2.0",
   "entrypoints": {
     "host": "lib/fabric.js"

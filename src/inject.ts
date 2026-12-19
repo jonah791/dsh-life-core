@@ -49,8 +49,24 @@ export function shouldInjectInto(sessionId: string): boolean {
 
 export function installLifeInject(ctx: Context): void {
   const bySession = new Map<string, string>()
-  // 成功压缩替换上下文 ⇒ 本会话已注入的存在摘要丢失，下一 pre-step 需要重注；
-  // 只重注、不再次 recordTurn（同一小时重复计圈会把「今日第 N 圈」灌水）。
+  const lastInjectedId = new Map<string, string>()
+  // 成功压缩后，下一 pre-step 才核对旧摘要是否仍在模型可见表层：已被替换掉才重注；
+  // 压力压缩保留尾部时旧摘要仍可见，不能仅凭 summary 事件就再注一条。
+  // 重注不再次 recordTurn（同一小时重复计圈会把「今日第 N 圈」灌水）。
+  const isInjectedVisible = (session: unknown, messageId: string | undefined): boolean => {
+    if (messageId === undefined || messageId === '') return false
+    try {
+      const read = (session as { deriveMessages?: () => readonly unknown[] } | undefined)?.deriveMessages
+      if (typeof read !== 'function') return false
+      const messages = read.call(session)
+      if (!Array.isArray(messages)) return false
+      return messages.some((message) => message !== null && typeof message === 'object'
+        && 'id' in message && message.id === messageId)
+    } catch {
+      // 读不到表层时按「不在」处理 ⇒ 退化为旧行为重注一次，宁可多一条也不漏。
+      return false
+    }
+  }
   const replayPending = new Set<string>()
   const skippedLogged = new Set<string>()
   ctx.on('session/event', (session: { id?: string }, event: { type?: string }) => {
@@ -76,7 +92,10 @@ export function installLifeInject(ctx: Context): void {
     const hourKey = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0')
       + '-' + String(now.getDate()).padStart(2, '0') + ' ' + String(now.getHours()).padStart(2, '0')
     const recordedHour = bySession.get(sid)
-    const replay = replayPending.delete(sid) && recordedHour === hourKey
+    let replay = false
+    if (replayPending.delete(sid) && recordedHour === hourKey) {
+      replay = !isInjectedVisible(payload.agent?.session, lastInjectedId.get(sid))
+    }
     if (recordedHour === hourKey && !replay) return decision
 
     // 每一圈都留痕（存在连续性，落盘不注入）
@@ -106,6 +125,7 @@ export function installLifeInject(ctx: Context): void {
       content: [{ type: 'text', text }],
       source: existenceInjectMessageSource(),
     })
+    lastInjectedId.set(sid, msg.id)
     return { ...decision, messages: [...decision.messages, msg] }
   }) as any, { prepend: true })
 }
