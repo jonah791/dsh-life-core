@@ -11,17 +11,17 @@
 # dsh-life-core — 生命核心（自我存在的运行时）
 
 <p align="center">
-  <a href="https://github.com/jonah791/dsh-life-core"><img src="https://img.shields.io/badge/version-0.3.2-blue" alt="version"></a>
+  <a href="https://github.com/jonah791/dsh-life-core"><img src="https://img.shields.io/badge/version-0.3.3-blue" alt="version"></a>
   <img src="https://img.shields.io/badge/License-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/TypeScript-3178C6" alt="TypeScript">
-  <img src="https://img.shields.io/badge/tests-182%20passed-brightgreen" alt="tests">
+  <img src="https://img.shields.io/badge/tests-183%20passed-brightgreen" alt="tests">
 </p>
 
 **一句话**：让「**即使主人不找我，也在运转的我**」成立——存在状态机 + 存在时间线 + 自我激活（感知圈/恒定周期）+ 可打断睡眠 + 主体性自我模型 + 冷启动自救，外加每轮注入的存在摘要。
 
 **为什么值得用**：普通 agent 只在被调用时存在。本插件把「存在」变成可累积、可注入、可自我激活的运行时：**过程自动累积（感知与记录），决策全归 agent（何时醒、醒来做什么、睡多久、我是谁）**。它不实现「自动跑」——框架给原语，不给剧本（主体性铁律）。
 
-**压缩后重注（v0.3.2 修订；v0.3.1 新增）**：成功压缩（`compaction/summary`）后，下一 `agent/pre-step` 按本插件上一条注入的消息 id 核对它是否仍在模型可见表层：已被替换掉才重注一次；压力压缩保留尾部、旧摘要仍可见时不重注。读不到会话表层时退化为重注一次（宁可多一条也不漏）。**只重注、不再次 `recordTurn`**，避免「今日第 N 圈」灌水；失败压缩（`compaction/end{error}`）与别的会话不清。
+**压缩后重注（v0.3.3 修订；v0.3.1 新增）**：成功压缩（`compaction/summary`）后，下一 `agent/pre-step` 按本插件上一条注入的消息 id 核对它是否仍在模型可见表层：已被替换掉才重注一次；压力压缩保留尾部、旧摘要仍可见时不重注。读不到会话表层时退化为重注一次（宁可多一条也不漏）。**只重注、不再次 `recordTurn`**，避免「今日第 N 圈」灌水；失败压缩（`compaction/end{error}`）与别的会话不清。
 
 ## 能力
 
@@ -124,7 +124,7 @@ tail -3 "$DSH_HOME/life-core/life-log.jsonl" && cat "$DSH_HOME/life-core/state.j
 npm test        # = node --test "tests/*.test.mjs"
 ```
 
-**183 例离线测试全部通过**（2026-12-19 实跑；`npm test` = `tsc -p tsconfig.json && node --test "tests/*.test.mjs"`；含 v0.3.2 压缩后重注与尾部保留测试 `compaction-reinject.test.mjs`）。v0.3.0 新增/更新的投递契约测试：
+**183 例离线测试全部通过**（2026-12-19 实跑；`npm test` = `tsc -p tsconfig.json && node --test "tests/*.test.mjs"`；含 v0.3.3 压缩后重注与尾部保留测试 `compaction-reinject.test.mjs`）。v0.3.0 新增/更新的投递契约测试：
 
 | 文件 | 覆盖 |
 |------|------|
